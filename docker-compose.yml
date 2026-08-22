@@ -1,0 +1,38 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: recoverai-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: recoverai
+      POSTGRES_USER: recoverai
+      POSTGRES_PASSWORD: recoverai_dev_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U recoverai -d recoverai"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ./backend
+    container_name: recoverai-backend
+    restart: unless-stopped
+    environment:
+       PYTHONPATH: /app
+       DATABASE_URL: postgresql+psycopg2://recoverai:recoverai_dev_password@postgres:5432/recoverai
+       RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID}
+       RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET}
+       RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET}
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
