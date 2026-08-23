@@ -262,12 +262,13 @@ def create_recovery_checkout(
             ),
         )
 
-    if decision.status != "pending":
+    if decision.status not in (
+        "pending",
+        "waiting_for_payment",
+    ):
         raise HTTPException(
             status_code=400,
-            detail=(
-                "Recovery decision is no longer pending."
-            ),
+            detail="Recovery decision is no longer pending.",
         )
 
     # ---------------------------------------------------------
@@ -314,7 +315,15 @@ def create_recovery_checkout(
         )
 
     # ---------------------------------------------------------
-    # 5. Prevent duplicate active checkout attempts
+    # 5. Determine Razorpay amount
+    # ---------------------------------------------------------
+
+    razorpay_amount = int(
+        transaction.amount * 100
+    )
+
+    # ---------------------------------------------------------
+    # 6. Prevent duplicate active checkout attempts
     # ---------------------------------------------------------
 
     existing_attempt = (
@@ -334,22 +343,59 @@ def create_recovery_checkout(
     )
 
     if existing_attempt:
-        return {
-            "decision_id": decision.id,
-            "transaction_id": transaction.id,
-            "order_id": (
+
+        adapter = RazorpayAdapter()
+
+        existing_order_result = (
+            adapter.fetch_order(
                 existing_attempt.provider_order_id
-            ),
-            "amount": transaction.amount,
-            "currency": transaction.currency,
-            "key_id": settings.RAZORPAY_KEY_ID,
-            "attempt_number": (
-                existing_attempt.attempt_number
-            ),
-        }
+            )
+        )
+
+        if (
+            existing_order_result.success
+            and existing_order_result.data
+        ):
+
+            existing_amount = int(
+                existing_order_result.data.get(
+                    "amount",
+                    0,
+                )
+            )
+
+            # Existing order matches the required amount.
+            if existing_amount == razorpay_amount:
+
+                return {
+                    "decision_id": decision.id,
+                    "transaction_id": transaction.id,
+                    "order_id": (
+                        existing_attempt.provider_order_id
+                    ),
+                    "amount": razorpay_amount,
+                    "currency": transaction.currency,
+                    "key_id": settings.RAZORPAY_KEY_ID,
+                    "attempt_number": (
+                        existing_attempt.attempt_number
+                    ),
+                }
+
+        # Existing order is invalid/stale
+        # or has the wrong amount.
+        existing_attempt.status = "superseded"
+
+        existing_attempt.failure_reason = (
+            "Previous recovery checkout was "
+            "superseded because the Razorpay "
+            "order amount did not match the "
+            "current transaction amount."
+        )
+
+        db.flush()
 
     # ---------------------------------------------------------
-    # 6. Determine attempt number
+    # 7. Determine attempt number
     # ---------------------------------------------------------
 
     attempt_count = (
@@ -364,13 +410,13 @@ def create_recovery_checkout(
     attempt_number = attempt_count + 1
 
     # ---------------------------------------------------------
-    # 7. Create Razorpay order
+    # 8. Create Razorpay order
     # ---------------------------------------------------------
 
     adapter = RazorpayAdapter()
 
     result = adapter.create_order(
-        amount=transaction.amount,
+        amount=razorpay_amount,
         currency=transaction.currency,
         receipt=(
             f"recoverai_{transaction.id}"
@@ -394,7 +440,7 @@ def create_recovery_checkout(
         )
 
     # ---------------------------------------------------------
-    # 8. Create payment attempt
+    # 9. Create payment attempt
     # ---------------------------------------------------------
 
     attempt = PaymentAttempt(
@@ -410,7 +456,7 @@ def create_recovery_checkout(
     db.add(attempt)
 
     # ---------------------------------------------------------
-    # 9. Create audit event
+    # 10. Create audit event
     # ---------------------------------------------------------
 
     audit_event = AuditEvent(
@@ -424,6 +470,7 @@ def create_recovery_checkout(
             f"Razorpay order={order_id}; "
             f"attempt={attempt_number}; "
             f"amount={transaction.amount}; "
+            f"razorpay_amount={razorpay_amount}; "
             f"currency={transaction.currency}."
         ),
     )
@@ -431,7 +478,7 @@ def create_recovery_checkout(
     db.add(audit_event)
 
     # ---------------------------------------------------------
-    # 10. Commit
+    # 11. Commit
     # ---------------------------------------------------------
 
     db.commit()
@@ -440,7 +487,7 @@ def create_recovery_checkout(
         "decision_id": decision.id,
         "transaction_id": transaction.id,
         "order_id": order_id,
-        "amount": transaction.amount,
+        "amount": razorpay_amount,
         "currency": transaction.currency,
         "key_id": settings.RAZORPAY_KEY_ID,
         "attempt_number": attempt_number,

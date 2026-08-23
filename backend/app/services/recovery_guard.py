@@ -33,7 +33,10 @@ def check_recovery_guard(
     # 1. Decision must still be pending
     # ---------------------------------------------------------
 
-    if decision.status != "pending":
+    if decision.status not in (
+        "pending",
+        "waiting_for_payment",
+    ):
         return RecoveryGuardResult(
             allowed=False,
             reason=(
