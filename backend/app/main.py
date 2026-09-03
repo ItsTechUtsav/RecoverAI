@@ -69,7 +69,7 @@ async def lifespan(app: FastAPI):
     yield
 
     # ---------------------------------------------------------
-    # Shutdown scheduler
+    # Shutdown recovery scheduler
     # ---------------------------------------------------------
 
     scheduler.shutdown(
@@ -88,10 +88,24 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+# =========================================================
+# CORS
+# =========================================================
+#
+# Allow the Vite development server from both common
+# localhost variants.
+#
+# This prevents browser-side "Failed to fetch" errors
+# when the frontend is opened using 127.0.0.1 instead of
+# localhost.
+#
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "http://localhost:5173",
+        "http://127.0.0.1:5173",
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -99,9 +113,17 @@ app.add_middleware(
 )
 
 
+# =========================================================
+# API ROUTERS
+# =========================================================
+
 app.include_router(webhook_router)
 app.include_router(recovery_router)
 
+
+# =========================================================
+# HEALTH CHECK
+# =========================================================
 
 @app.get("/health")
 def health_check():

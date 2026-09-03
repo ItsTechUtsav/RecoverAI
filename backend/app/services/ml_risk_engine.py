@@ -26,9 +26,17 @@ def calculate_ml_risk(
     payment_method: str | None = None,
 ) -> RiskResult:
 
+    # ---------------------------------------------------------
+    # 1. Classify failure
+    # ---------------------------------------------------------
+
     failure_classification = classify_failure(
         failure_reason
     )
+
+    # ---------------------------------------------------------
+    # 2. Customer historical payment statistics
+    # ---------------------------------------------------------
 
     total_payments = (
         successful_payments
@@ -42,6 +50,10 @@ def calculate_ml_risk(
         )
     else:
         customer_success_rate = 0.5
+
+    # ---------------------------------------------------------
+    # 3. Build ML feature set
+    # ---------------------------------------------------------
 
     features = pd.DataFrame(
         [
@@ -64,7 +76,17 @@ def calculate_ml_risk(
         ]
     )
 
-    model = joblib.load(MODEL_PATH)
+    # ---------------------------------------------------------
+    # 4. Load trained model
+    # ---------------------------------------------------------
+
+    model = joblib.load(
+        MODEL_PATH
+    )
+
+    # ---------------------------------------------------------
+    # 5. Predict recovery probability
+    # ---------------------------------------------------------
 
     recovery_probability = float(
         model.predict_proba(features)[0][1]
@@ -78,13 +100,14 @@ def calculate_ml_risk(
         ),
     )
 
-    # Convert recovery probability into
-    # a 0-100 recovery opportunity score.
+    # ---------------------------------------------------------
+    # 6. Convert probability into score
+    # ---------------------------------------------------------
+
     risk_score = round(
         recovery_probability * 100
     )
 
-    # Keep the existing API contract.
     if risk_score >= 70:
         risk_level = "HIGH"
 
@@ -94,9 +117,17 @@ def calculate_ml_risk(
     else:
         risk_level = "LOW"
 
+    # ---------------------------------------------------------
+    # 7. Expected recovery
+    # ---------------------------------------------------------
+
     expected_recovery = round(
         amount * recovery_probability
     )
+
+    # ---------------------------------------------------------
+    # 8. Human-readable AI reasoning
+    # ---------------------------------------------------------
 
     reasoning_parts = [
         (
@@ -110,21 +141,37 @@ def calculate_ml_risk(
         ),
     ]
 
-    if attempt_count == 1:
+    # IMPORTANT:
+    #
+    # attempt_count represents ACTUAL payment outcomes.
+    #
+    # checkout_created is intentionally NOT counted.
+    # superseded is intentionally NOT counted.
+    #
+    # Therefore:
+    #   1 = original failed payment
+    #   2 = recovery payment attempt
+    #   3 = third actual payment attempt
+
+    if attempt_count <= 1:
         reasoning_parts.append(
-            "This is the first payment attempt."
+            "This is the first actual payment attempt."
         )
 
     elif attempt_count == 2:
         reasoning_parts.append(
-            "This is the second payment attempt."
+            "This is the second actual payment attempt."
         )
 
-    elif attempt_count >= 3:
+    else:
         reasoning_parts.append(
-            "Multiple payment attempts have "
-            "already failed."
+            f"This is actual payment attempt "
+            f"number {attempt_count}."
         )
+
+    # ---------------------------------------------------------
+    # 9. Customer history
+    # ---------------------------------------------------------
 
     if total_payments > 0:
         reasoning_parts.append(
@@ -132,9 +179,19 @@ def calculate_ml_risk(
             f"is {customer_success_rate:.1%}."
         )
 
+    else:
+        reasoning_parts.append(
+            "No previous customer payment history "
+            "is available."
+        )
+
     reasoning = " ".join(
         reasoning_parts
     )
+
+    # ---------------------------------------------------------
+    # 10. Return risk result
+    # ---------------------------------------------------------
 
     return RiskResult(
         risk_score=risk_score,

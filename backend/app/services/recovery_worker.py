@@ -259,14 +259,20 @@ def process_pending_recovery_decisions(
             # 7. Determine attempt number
             # -------------------------------------------------
 
-            attempt_count = (
-                db.query(PaymentAttempt)
-                .filter(
-                    PaymentAttempt.transaction_id
-                    == transaction.id
-                )
-                .count()
+            actual_attempt_count = (
+    db.query(PaymentAttempt)
+    .filter(
+        PaymentAttempt.transaction_id
+        == transaction.id,
+        PaymentAttempt.status.in_(
+            (
+                "failed",
+                "captured",
             )
+        ),
+    )
+    .count()
+)
 
             # -------------------------------------------------
             # 8. Store recovery payment attempt
@@ -278,7 +284,7 @@ def process_pending_recovery_decisions(
                 provider_order_id=order_id,
                 provider_payment_id=None,
                 attempt_number=(
-                    attempt_count + 1
+                    actual_attempt_count + 1
                 ),
                 status="checkout_created",
                 failure_reason=None,

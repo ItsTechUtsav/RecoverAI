@@ -22,20 +22,41 @@ def create_risk_assessment(
     transaction: Transaction,
 ):
     # ---------------------------------------------------------
-    # 1. Count payment attempts
+    # 1. Count ONLY actual payment outcomes
+    # ---------------------------------------------------------
+    #
+    # checkout_created and superseded are NOT payment attempts.
+    #
+    # Actual payment outcomes:
+    #   failed
+    #   captured
+    #
+    # This keeps the AI attempt context consistent with the
+    # payment-attempt guard.
     # ---------------------------------------------------------
 
     attempt_count = (
         db.query(PaymentAttempt)
         .filter(
             PaymentAttempt.transaction_id
-            == transaction.id
+            == transaction.id,
+            PaymentAttempt.status.in_(
+                (
+                    "failed",
+                    "captured",
+                )
+            ),
         )
         .count()
     )
 
     # ---------------------------------------------------------
     # 2. Get customer's PREVIOUS payment history
+    # ---------------------------------------------------------
+    #
+    # Exclude the current transaction.
+    # Only completed transactions are considered successful
+    # history; failed transactions are counted separately.
     # ---------------------------------------------------------
 
     successful_payments = (
@@ -148,9 +169,11 @@ def create_risk_assessment(
         db=db,
         transaction_id=transaction.id,
         event_type="risk_assessed",
-        source="ml-risk-engine"
-        if model_version == "ml-v1"
-        else "rules-risk-engine",
+        source=(
+            "ml-risk-engine"
+            if model_version == "ml-v1"
+            else "rules-risk-engine"
+        ),
         model_version=model_version,
         details=(
             f"Risk score={result.risk_score}; "
@@ -166,7 +189,6 @@ def create_risk_assessment(
     # IMPORTANT:
     # Do NOT commit here.
     #
-    # The payment event processor owns
-    # the final database commit.
+    # The caller owns the final database commit.
 
     return assessment

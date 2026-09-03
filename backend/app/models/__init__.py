@@ -6,3 +6,5 @@ from app.models.webhook_event import WebhookEvent
 from app.models.risk_assessment import RiskAssessment
 from app.models.recovery_decision import RecoveryDecision
 from app.models.audit_event import AuditEvent
+from app.models.recovery_batch import RecoveryBatch
+from app.models.batch_transaction import BatchTransaction

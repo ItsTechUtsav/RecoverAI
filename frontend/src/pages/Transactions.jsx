@@ -1,99 +1,382 @@
-import { useEffect, useState } from "react";
-import { getRecoveryTransactions } from "../services/api";
-import "./Transactions.css";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
-function formatAmount(amount, currency = "INR") {
-  if (amount == null) return "—";
+import { getRecoveryTransactions } from "../services/api";
+
+import "./Transactions.css";
+
+
+const FILTERS = {
+  ALL: "all",
+  FAILED: "failed",
+  RECOVERING: "recovering",
+  RECOVERED: "recovered",
+};
+
+
+/* =========================================================
+   HELPERS
+   ========================================================= */
+
+function formatCurrency(amount, currency = "INR") {
+  const numericAmount = Number(amount || 0);
 
   return new Intl.NumberFormat("en-IN", {
     style: "currency",
     currency,
     maximumFractionDigits: 2,
-  }).format(amount);
+  }).format(numericAmount);
 }
 
-function formatProbability(value) {
-  if (value == null) return "—";
 
-  return `${Math.round(value * 100)}%`;
+function formatDate(value) {
+  if (!value) {
+    return "—";
+  }
+
+  const date = new Date(value);
+
+  if (Number.isNaN(date.getTime())) {
+    return "—";
+  }
+
+  return date.toLocaleString("en-IN", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
-function formatDecision(decision) {
-  if (!decision) return "PENDING";
 
-  return decision
-    .replaceAll("_", " ")
-    .toLowerCase()
-    .replace(/\b\w/g, (char) => char.toUpperCase());
+function shortId(value, start = 8, end = 6) {
+  if (!value) {
+    return "—";
+  }
+
+  if (value.length <= start + end + 3) {
+    return value;
+  }
+
+  return `${value.slice(0, start)}...${value.slice(-end)}`;
 }
 
-function formatStatus(status) {
-  if (!status) return "—";
 
-  return status
-    .replaceAll("_", " ")
-    .toLowerCase()
-    .replace(/\b\w/g, (char) => char.toUpperCase());
+function normalizeStatus(value) {
+  return String(value || "").toLowerCase();
 }
+
+
+/* =========================================================
+   TRANSACTION STATUS
+   ========================================================= */
+
+function getTransactionStatus(item) {
+  return normalizeStatus(
+    item?.transaction?.status
+  );
+}
+
+
+/* =========================================================
+   RECOVERY STATUS
+   ========================================================= */
+
+function getRecoveryStatus(item) {
+  const recovery = item?.recovery;
+
+  if (!recovery) {
+    return "none";
+  }
+
+  const status = normalizeStatus(
+    recovery.status
+  );
+
+  if (status === "completed") {
+    return "completed";
+  }
+
+  if (
+    status === "pending" ||
+    status === "waiting_for_payment" ||
+    status === "processing"
+  ) {
+    return "recovering";
+  }
+
+  if (status === "failed") {
+    return "failed";
+  }
+
+  return status || "none";
+}
+
+
+/* =========================================================
+   FILTER STATUS
+   =========================================================
+   
+   IMPORTANT:
+   
+   A transaction can have:
+   
+   Payment Status:
+       failed
+   
+   AND
+   
+   Recovery Status:
+       recovering
+   
+   at the same time.
+   
+   For the primary transaction filters we treat the
+   actual payment lifecycle as the source of truth.
+   
+   Therefore:
+   
+   failed payment -> Failed
+   
+   captured + completed recovery -> Recovered
+   
+   active recovery on a non-failed payment -> Recovering
+   ========================================================= */
+
+function getFilterStatus(item) {
+  const transactionStatus =
+    getTransactionStatus(item);
+
+  const recoveryStatus =
+    getRecoveryStatus(item);
+
+  /*
+   * Successfully recovered transaction.
+   */
+  if (
+    transactionStatus === "captured" &&
+    recoveryStatus === "completed"
+  ) {
+    return FILTERS.RECOVERED;
+  }
+
+  /*
+   * IMPORTANT:
+   *
+   * Failed payment remains Failed even when
+   * an AI recovery workflow is currently active.
+   */
+  if (
+    transactionStatus === "failed"
+  ) {
+    return FILTERS.FAILED;
+  }
+
+  /*
+   * Active recovery for non-failed transactions.
+   */
+  if (
+    recoveryStatus === "recovering" ||
+    recoveryStatus === "processing"
+  ) {
+    return FILTERS.RECOVERING;
+  }
+
+  return FILTERS.ALL;
+}
+
+
+/* =========================================================
+   RISK
+   ========================================================= */
+
+function getRiskClass(level) {
+  const normalized = normalizeStatus(level);
+
+  if (normalized === "high") {
+    return "high";
+  }
+
+  if (normalized === "medium") {
+    return "medium";
+  }
+
+  if (normalized === "low") {
+    return "low";
+  }
+
+  return "neutral";
+}
+
+
+/* =========================================================
+   DECISION
+   ========================================================= */
 
 function getDecisionClass(decision) {
-  if (!decision) return "neutral";
+  const normalized =
+    normalizeStatus(decision);
 
-  if (decision === "RETRY_PAYMENT") return "retry";
-  if (decision === "ESCALATE") return "escalate";
-  if (decision === "DO_NOT_RETRY") return "danger";
-  if (decision === "STOP_RETRIES") return "danger";
-  if (decision === "REQUEST_CUSTOMER_ACTION") {
+  if (normalized.includes("retry")) {
+    return "retry";
+  }
+
+  if (
+    normalized.includes("escalate") ||
+    normalized.includes("manual")
+  ) {
+    return "escalate";
+  }
+
+  if (
+    normalized.includes("block") ||
+    normalized.includes("cancel")
+  ) {
+    return "danger";
+  }
+
+  if (normalized.includes("action")) {
     return "action";
   }
 
   return "neutral";
 }
 
-function getRiskClass(level) {
-  if (!level) return "neutral";
 
-  if (level === "HIGH") return "high";
-  if (level === "MEDIUM") return "medium";
-  if (level === "LOW") return "low";
+/* =========================================================
+   PAYMENT STATUS LABEL
+   ========================================================= */
 
-  return "neutral";
+function getStatusLabel(status) {
+  switch (status) {
+    case "captured":
+      return "Captured";
+
+    case "failed":
+      return "Failed";
+
+    case "pending":
+      return "Pending";
+
+    case "processing":
+      return "Processing";
+
+    default:
+      return status
+        ? status.charAt(0).toUpperCase() +
+            status.slice(1)
+        : "Unknown";
+  }
 }
 
-export default function Transactions() {
-  const [transactions, setTransactions] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const navigate = useNavigate();
-  useEffect(() => {
-    loadTransactions();
-  }, []);
 
-  async function loadTransactions() {
+/* =========================================================
+   RECOVERY STATUS LABEL
+   ========================================================= */
+
+function getRecoveryLabel(status) {
+  switch (status) {
+    case "completed":
+      return "Recovered";
+
+    case "recovering":
+      return "In Recovery";
+
+    case "failed":
+      return "Recovery Failed";
+
+    case "none":
+      return "—";
+
+    default:
+      return status
+        ? status
+            .split("_")
+            .map(
+              (part) =>
+                part.charAt(0).toUpperCase() +
+                part.slice(1)
+            )
+            .join(" ")
+        : "—";
+  }
+}
+
+
+/* =========================================================
+   PAGE
+   ========================================================= */
+
+export default function Transactions() {
+  const navigate = useNavigate();
+
+  const [transactions, setTransactions] =
+    useState([]);
+
+  const [activeFilter, setActiveFilter] =
+    useState(FILTERS.ALL);
+
+  const [loading, setLoading] =
+    useState(true);
+
+  const [refreshing, setRefreshing] =
+    useState(false);
+
+  const [error, setError] =
+    useState("");
+
+
+  /* =======================================================
+     LOAD TRANSACTIONS
+     ======================================================= */
+
+  async function loadTransactions(
+    showRefresh = false
+  ) {
     try {
-      setLoading(true);
       setError("");
 
-      const data = await getRecoveryTransactions();
+      if (showRefresh) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
+
+      const response =
+        await getRecoveryTransactions();
 
       /*
-       * Backend response:
+       * API normally returns an array.
+       *
+       * Keep defensive handling for:
        *
        * [
-       *   {
-       *     transaction: {...},
-       *     risk: {...},
-       *     recovery: {...}
-       *   }
+       *   ...
        * ]
+       *
+       * OR
+       *
+       * {
+       *   data: [...]
+       * }
+       *
+       * OR
+       *
+       * {
+       *   transactions: [...]
+       * }
        */
 
-      if (!Array.isArray(data)) {
-        throw new Error(
-          "Unexpected response received from recovery API."
-        );
-      }
+      const data = Array.isArray(response)
+        ? response
+        : Array.isArray(response?.data)
+        ? response.data
+        : Array.isArray(
+            response?.transactions
+          )
+        ? response.transactions
+        : [];
 
       setTransactions(data);
     } catch (err) {
@@ -103,288 +386,699 @@ export default function Transactions() {
       );
 
       setError(
-        err.message ||
+        err?.response?.data?.detail ||
+          err?.message ||
           "Unable to load transactions."
       );
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }
 
+
+  /* =======================================================
+     INITIAL LOAD
+     ======================================================= */
+
+  useEffect(() => {
+    loadTransactions();
+  }, []);
+
+
+  /* =======================================================
+     COUNTS
+     ======================================================= */
+
+  const counts = useMemo(() => {
+    const result = {
+      all: transactions.length,
+      failed: 0,
+      recovering: 0,
+      recovered: 0,
+    };
+
+    transactions.forEach((item) => {
+      const transactionStatus =
+        getTransactionStatus(item);
+
+      const recoveryStatus =
+        getRecoveryStatus(item);
+
+      /*
+       * FAILED
+       *
+       * Count based on the actual payment status.
+       *
+       * This intentionally does NOT exclude a payment
+       * just because its recovery is currently active.
+       */
+      if (
+        transactionStatus === "failed"
+      ) {
+        result.failed += 1;
+      }
+
+      /*
+       * RECOVERED
+       */
+      if (
+        transactionStatus === "captured" &&
+        recoveryStatus === "completed"
+      ) {
+        result.recovered += 1;
+      }
+
+      /*
+       * RECOVERING
+       *
+       * A transaction with an active recovery workflow.
+       *
+       * We intentionally keep this as an independent
+       * operational metric rather than using getFilterStatus().
+       */
+      if (
+        recoveryStatus === "recovering" ||
+        recoveryStatus === "processing"
+      ) {
+        result.recovering += 1;
+      }
+    });
+
+    return result;
+  }, [transactions]);
+
+
+  /* =======================================================
+     FILTERED TRANSACTIONS
+     ======================================================= */
+
+  const filteredTransactions =
+    useMemo(() => {
+      if (activeFilter === FILTERS.ALL) {
+        return transactions;
+      }
+
+      return transactions.filter(
+        (item) =>
+          getFilterStatus(item) ===
+          activeFilter
+      );
+    }, [
+      transactions,
+      activeFilter,
+    ]);
+
+
+  /* =======================================================
+     NAVIGATION
+     ======================================================= */
+
+  function openTransaction(
+    transactionId
+  ) {
+    if (!transactionId) {
+      return;
+    }
+
+    navigate(
+      `/transactions/${transactionId}`
+    );
+  }
+
+
+  /* =======================================================
+     LOADING
+     ======================================================= */
+
+  if (loading) {
+    return (
+      <div className="transactions-page">
+        <div className="transactions-loading">
+          Loading recovery transactions...
+        </div>
+      </div>
+    );
+  }
+
+
+  /* =======================================================
+     RENDER
+     ======================================================= */
+
   return (
-    <main className="transactions-page">
+    <div className="transactions-page">
 
-      {/* -------------------------------------------------- */}
-      {/* Header */}
-      {/* -------------------------------------------------- */}
+      {/* ===================================================
+          HEADER
+          =================================================== */}
 
-      <section className="page-header">
+      <div className="page-header">
+
         <div>
           <p className="eyebrow">
             RECOVERY OPERATIONS
           </p>
 
-          <h1>Failed Transactions</h1>
+          <h1>
+            Recovery Transactions
+          </h1>
 
           <p className="page-description">
-            Review failed payments, recovery risk,
-            and automated recovery decisions.
+            Track failed payments, AI recovery
+            decisions, and successfully recovered
+            revenue in one place.
           </p>
         </div>
 
         <button
+          type="button"
           className="refresh-button"
-          onClick={loadTransactions}
-          disabled={loading}
+          onClick={() =>
+            loadTransactions(true)
+          }
+          disabled={refreshing}
         >
-          {loading ? "Refreshing..." : "Refresh"}
+          {refreshing
+            ? "Refreshing..."
+            : "Refresh"}
         </button>
-      </section>
+
+      </div>
 
 
-      {/* -------------------------------------------------- */}
-      {/* Error */}
-      {/* -------------------------------------------------- */}
+      {/* ===================================================
+          ERROR
+          =================================================== */}
 
       {error && (
         <div className="error-box">
+
           <strong>
             Unable to load transactions
           </strong>
 
-          <span>{error}</span>
+          <span>
+            {error}
+          </span>
+
         </div>
       )}
 
 
-      {/* -------------------------------------------------- */}
-      {/* Loading */}
-      {/* -------------------------------------------------- */}
+      {/* ===================================================
+          FILTERS
+          =================================================== */}
 
-      {loading && !error && (
-        <div className="loading-state">
-          Loading recovery data...
-        </div>
-      )}
+      <div className="transaction-filters">
+
+        {/* ALL */}
+
+        <button
+          type="button"
+          className={
+            activeFilter === FILTERS.ALL
+              ? "filter-button active"
+              : "filter-button"
+          }
+          onClick={() =>
+            setActiveFilter(
+              FILTERS.ALL
+            )
+          }
+        >
+          All
+
+          <span>
+            {counts.all}
+          </span>
+        </button>
 
 
-      {/* -------------------------------------------------- */}
-      {/* Empty */}
-      {/* -------------------------------------------------- */}
+        {/* FAILED */}
 
-      {!loading &&
-        !error &&
-        transactions.length === 0 && (
-          <div className="empty-state">
-            <h3>No failed transactions</h3>
+        <button
+          type="button"
+          className={
+            activeFilter === FILTERS.FAILED
+              ? "filter-button active"
+              : "filter-button"
+          }
+          onClick={() =>
+            setActiveFilter(
+              FILTERS.FAILED
+            )
+          }
+        >
+          Failed
 
-            <p>
-              RecoverAI has no failed payments to
-              analyse right now.
-            </p>
+          <span>
+            {counts.failed}
+          </span>
+        </button>
+
+
+        {/* RECOVERING */}
+
+        <button
+          type="button"
+          className={
+            activeFilter ===
+            FILTERS.RECOVERING
+              ? "filter-button active"
+              : "filter-button"
+          }
+          onClick={() =>
+            setActiveFilter(
+              FILTERS.RECOVERING
+            )
+          }
+        >
+          Recovering
+
+          <span>
+            {counts.recovering}
+          </span>
+        </button>
+
+
+        {/* RECOVERED */}
+
+        <button
+          type="button"
+          className={
+            activeFilter ===
+            FILTERS.RECOVERED
+              ? "filter-button active"
+              : "filter-button"
+          }
+          onClick={() =>
+            setActiveFilter(
+              FILTERS.RECOVERED
+            )
+          }
+        >
+          Recovered
+
+          <span>
+            {counts.recovered}
+          </span>
+        </button>
+
+      </div>
+
+
+      {/* ===================================================
+          TABLE / EMPTY STATE
+          =================================================== */}
+
+      {filteredTransactions.length === 0 ? (
+
+        <div className="empty-state">
+
+          <div className="empty-icon">
+            ✓
           </div>
-        )}
+
+          <h3>
+            No transactions found
+          </h3>
+
+          <p>
+            There are no transactions matching
+            the selected filter.
+          </p>
+
+        </div>
+
+      ) : (
+
+        <div className="transactions-card">
+
+          <div className="table-wrapper">
+
+            <table>
+
+              <thead>
+
+                <tr>
+                  <th>Transaction</th>
+                  <th>Customer</th>
+                  <th>Amount</th>
+                  <th>Payment Status</th>
+                  <th>AI Risk</th>
+                  <th>Recovery</th>
+                  <th>Decision</th>
+                  <th>Updated</th>
+                </tr>
+
+              </thead>
 
 
-      {/* -------------------------------------------------- */}
-      {/* Transactions */}
-      {/* -------------------------------------------------- */}
+              <tbody>
 
-      {!loading &&
-        !error &&
-        transactions.length > 0 && (
-          <section className="transactions-card">
-
-            <div className="table-wrapper">
-
-              <table>
-
-                <thead>
-                  <tr>
-                    <th>Transaction</th>
-                    <th>Amount</th>
-                    <th>Failure</th>
-                    <th>Risk</th>
-                    <th>Recovery</th>
-                    <th>Decision</th>
-                  </tr>
-                </thead>
-
-                <tbody>
-
-                  {transactions.map((item) => {
+                {filteredTransactions.map(
+                  (item) => {
 
                     const transaction =
-                      item.transaction;
+                      item?.transaction ||
+                      {};
+
+                    const customer =
+                      item?.customer ||
+                      {};
 
                     const risk =
-                      item.risk;
+                      item?.risk ||
+                      {};
 
                     const recovery =
-                      item.recovery;
+                      item?.recovery ||
+                      {};
 
-                    if (!transaction) {
-                      return null;
-                    }
+                    const transactionStatus =
+                      getTransactionStatus(
+                        item
+                      );
+
+                    const recoveryStatus =
+                      getRecoveryStatus(
+                        item
+                      );
+
+                    const transactionFilter =
+                      getFilterStatus(
+                        item
+                      );
+
+                    const riskLevel =
+                      risk.risk_level ||
+                      risk.riskLevel;
+
+                    const decision =
+                      recovery.decision;
+
 
                     return (
                       <tr
-  key={transaction.id}
-  className="transaction-row"
-  onClick={() =>
-    navigate(
-      `/transactions/${transaction.id}`
-    )
-  }
->
+                        key={
+                          transaction.id ||
+                          transaction.external_payment_id
+                        }
+                        className={
+                          `transaction-row ${transactionFilter}`
+                        }
+                        onClick={() =>
+                          openTransaction(
+                            transaction.id
+                          )
+                        }
+                      >
 
-                        {/* -------------------------------- */}
-                        {/* Transaction */}
-                        {/* -------------------------------- */}
+                        {/* =================================
+                            TRANSACTION
+                            ================================= */}
 
                         <td>
+
                           <div className="transaction-cell">
 
-                            <span className="transaction-id">
-                              {transaction.id
-                                ? `${transaction.id.slice(
-                                    0,
-                                    8
-                                  )}...`
-                                : "—"}
-                            </span>
+                            <strong className="transaction-id">
+                              {shortId(
+                                transaction.id
+                              )}
+                            </strong>
 
                             <span className="payment-id">
-                              {transaction
-                                .external_payment_id ||
-                                "—"}
+                              {shortId(
+                                transaction.external_payment_id,
+                                12,
+                                6
+                              )}
                             </span>
 
                             <span className="method">
-                              {transaction
-                                .payment_method ||
-                                "Unknown"}
+                              {transaction.payment_method ||
+                                "—"}
                             </span>
 
                           </div>
+
                         </td>
 
 
-                        {/* -------------------------------- */}
-                        {/* Amount */}
-                        {/* -------------------------------- */}
+                        {/* =================================
+                            CUSTOMER
+                            ================================= */}
 
                         <td>
+
+                          <div className="customer-cell">
+
+                            <strong>
+                              {customer.name ||
+                                "Unknown Customer"}
+                            </strong>
+
+                            <span>
+                              {customer.email ||
+                                "No email"}
+                            </span>
+
+                          </div>
+
+                        </td>
+
+
+                        {/* =================================
+                            AMOUNT
+                            ================================= */}
+
+                        <td>
+
                           <span className="amount">
-                            {formatAmount(
+                            {formatCurrency(
                               transaction.amount,
                               transaction.currency
                             )}
                           </span>
+
                         </td>
 
 
-                        {/* -------------------------------- */}
-                        {/* Failure */}
-                        {/* -------------------------------- */}
+                        {/* =================================
+                            PAYMENT STATUS
+                            ================================= */}
 
                         <td>
-                          <span className="failure-reason">
-                            {transaction
-                              .failure_reason ||
-                              "Unknown failure"}
-                          </span>
+
+                          <div className="status-cell">
+
+                            <span
+                              className={
+                                `payment-status-badge ${transactionStatus}`
+                              }
+                            >
+
+                              <span className="status-dot" />
+
+                              {getStatusLabel(
+                                transactionStatus
+                              )}
+
+                            </span>
+
+
+                            {transaction.failure_reason &&
+                              transactionStatus ===
+                                "failed" && (
+
+                                <span className="failure-reason">
+
+                                  {
+                                    transaction.failure_reason
+                                  }
+
+                                </span>
+
+                              )}
+
+                          </div>
+
                         </td>
 
 
-                        {/* -------------------------------- */}
-                        {/* Risk */}
-                        {/* -------------------------------- */}
+                        {/* =================================
+                            AI RISK
+                            ================================= */}
 
                         <td>
+
                           <div className="risk-cell">
 
                             <span
-                              className={`risk-badge ${getRiskClass(
-                                risk?.risk_level
-                              )}`}
+                              className={
+                                `risk-badge ${getRiskClass(
+                                  riskLevel
+                                )}`
+                              }
                             >
-                              {risk?.risk_level ||
+                              {riskLevel ||
                                 "UNKNOWN"}
                             </span>
 
-                            {risk?.risk_score !=
-                              null && (
-                              <span className="risk-score">
-                                Score{" "}
-                                {risk.risk_score}
-                              </span>
+                            <span className="risk-score">
+                              {risk.risk_score != null
+                                ? `Score ${Math.round(
+                                    Number(
+                                      risk.risk_score
+                                    )
+                                  )}`
+                                : "No score"}
+                            </span>
+
+                          </div>
+
+                        </td>
+
+
+                        {/* =================================
+                            RECOVERY
+                            ================================= */}
+
+                        <td>
+
+                          <div className="recovery-cell">
+
+                            <span
+                              className={
+                                `recovery-badge ${recoveryStatus}`
+                              }
+                            >
+                              {getRecoveryLabel(
+                                recoveryStatus
+                              )}
+                            </span>
+
+
+                            {recoveryStatus ===
+                              "completed" && (
+
+                              <strong>
+                                {formatCurrency(
+                                  transaction.amount,
+                                  transaction.currency
+                                )}
+                              </strong>
+
                             )}
 
                           </div>
+
                         </td>
 
 
-                        {/* -------------------------------- */}
-                        {/* Recovery */}
-                        {/* -------------------------------- */}
+                        {/* =================================
+                            DECISION
+                            ================================= */}
 
                         <td>
-                          <div className="recovery-cell">
 
-                            <strong>
-                              {formatProbability(
-                                risk?.recovery_probability
-                              )}
-                            </strong>
-
-                            <span>
-                              probability
-                            </span>
-
-                          </div>
-                        </td>
-
-
-                        {/* -------------------------------- */}
-                        {/* Decision */}
-                        {/* -------------------------------- */}
-
-                        <td>
                           <div className="decision-cell">
 
-                            <span
-                              className={`decision-badge ${getDecisionClass(
-                                recovery?.decision
-                              )}`}
-                            >
-                              {formatDecision(
-                                recovery?.decision
-                              )}
-                            </span>
+                            {decision ? (
 
-                            <span className="decision-status">
-                              {formatStatus(
-                                recovery?.status
-                              )}
-                            </span>
+                              <span
+                                className={
+                                  `decision-badge ${getDecisionClass(
+                                    decision
+                                  )}`
+                                }
+                              >
+                                {String(
+                                  decision
+                                ).replaceAll(
+                                  "_",
+                                  " "
+                                )}
+                              </span>
+
+                            ) : (
+
+                              <span className="decision-badge neutral">
+                                —
+                              </span>
+
+                            )}
+
+
+                            {recovery.status && (
+
+                              <span className="decision-status">
+                                {String(
+                                  recovery.status
+                                ).replaceAll(
+                                  "_",
+                                  " "
+                                )}
+                              </span>
+
+                            )}
 
                           </div>
+
+                        </td>
+
+
+                        {/* =================================
+                            UPDATED
+                            ================================= */}
+
+                        <td>
+
+                          <span className="updated-date">
+                            {formatDate(
+                              transaction.updated_at
+                            )}
+                          </span>
+
                         </td>
 
                       </tr>
                     );
-                  })}
+                  }
+                )}
 
-                </tbody>
+              </tbody>
 
-              </table>
+            </table>
 
-            </div>
+          </div>
 
-          </section>
-        )}
 
-    </main>
+          {/* ===============================================
+              FOOTER
+              =============================================== */}
+
+          <div className="table-footer">
+
+            Showing{" "}
+
+            <strong>
+              {filteredTransactions.length}
+            </strong>{" "}
+
+            transaction
+            {filteredTransactions.length === 1
+              ? ""
+              : "s"}
+
+          </div>
+
+        </div>
+
+      )}
+
+    </div>
   );
 }

@@ -15,18 +15,38 @@ from app.services.audit_service import (
 MAX_PAYMENT_ATTEMPTS = 3
 
 
+# =========================================================
+# AI CONFIDENCE THRESHOLDS
+# =========================================================
+
+HIGH_CONFIDENCE = 0.70
+MEDIUM_CONFIDENCE = 0.40
+LOW_CONFIDENCE = 0.20
+
+
+# =========================================================
+# FAILURE CLASSIFICATION
+# =========================================================
+
 def classify_failure(
     failure_reason: Optional[str],
 ) -> str:
     """
     Normalize provider-specific failure messages
     into internal recovery categories.
+
+    These classifications act as safety gates
+    before ML probability is considered.
     """
 
     if not failure_reason:
         return "UNKNOWN"
 
     reason = failure_reason.lower()
+
+    # -----------------------------------------------------
+    # Retryable technical failures
+    # -----------------------------------------------------
 
     retryable_keywords = (
         "timeout",
@@ -44,6 +64,10 @@ def classify_failure(
     ):
         return "RETRYABLE"
 
+    # -----------------------------------------------------
+    # Customer action required
+    # -----------------------------------------------------
+
     customer_action_keywords = (
         "insufficient funds",
         "card expired",
@@ -59,6 +83,10 @@ def classify_failure(
     ):
         return "CUSTOMER_ACTION"
 
+    # -----------------------------------------------------
+    # Hard non-recoverable failures
+    # -----------------------------------------------------
+
     non_recoverable_keywords = (
         "fraud",
         "account blocked",
@@ -72,8 +100,16 @@ def classify_failure(
     ):
         return "NON_RECOVERABLE"
 
+    # -----------------------------------------------------
+    # Unknown
+    # -----------------------------------------------------
+
     return "UNKNOWN"
 
+
+# =========================================================
+# RECOVERY DECISION
+# =========================================================
 
 def create_recovery_decision(
     db: Session,
@@ -81,9 +117,9 @@ def create_recovery_decision(
     risk_assessment: RiskAssessment,
 ) -> RecoveryDecision:
 
-    # ---------------------------------------------------------
-    # 1. Idempotency — existing pending decision
-    # ---------------------------------------------------------
+    # -----------------------------------------------------
+    # 1. Idempotency
+    # -----------------------------------------------------
 
     existing_decision = (
         db.query(RecoveryDecision)
@@ -102,27 +138,67 @@ def create_recovery_decision(
     if existing_decision:
         return existing_decision
 
-    # ---------------------------------------------------------
-    # 2. Count payment attempts
-    # ---------------------------------------------------------
+    # -----------------------------------------------------
+    # 2. Count actual payment attempts
+    # -----------------------------------------------------
+    #
+    # IMPORTANT:
+    #
+    # checkout_created and superseded are NOT payment
+    # outcomes and therefore do not consume the limit.
+    #
 
-    attempt_count = len(
+    actual_attempt_count = (
+        db.query(
+            # We only count real payment outcomes.
+            RecoveryDecision
+        )
+    )
+
+    payment_attempts = (
         transaction.payment_attempts
     )
 
-    # ---------------------------------------------------------
+    actual_attempt_count = sum(
+        1
+        for attempt in payment_attempts
+        if attempt.status in (
+            "failed",
+            "captured",
+        )
+    )
+
+    # -----------------------------------------------------
     # 3. Classify failure
-    # ---------------------------------------------------------
+    # -----------------------------------------------------
 
     failure_classification = classify_failure(
         transaction.failure_reason
     )
 
-    # ---------------------------------------------------------
-    # 4. Default decision
-    # ---------------------------------------------------------
+    # -----------------------------------------------------
+    # 4. Read ML probability
+    # -----------------------------------------------------
+
+    recovery_probability = (
+        risk_assessment.recovery_probability
+    )
+
+    # Keep probability safely inside [0, 1].
+    recovery_probability = max(
+        0.0,
+        min(
+            recovery_probability,
+            1.0,
+        ),
+    )
+
+    # -----------------------------------------------------
+    # 5. Default decision
+    # -----------------------------------------------------
 
     decision = "ESCALATE"
+
     priority = 50
 
     reason = (
@@ -131,13 +207,23 @@ def create_recovery_decision(
 
     scheduled_at: Optional[datetime] = None
 
-    # ---------------------------------------------------------
-    # 5. Maximum attempt guardrail
-    # ---------------------------------------------------------
+    # =====================================================
+    # HARD SAFETY GATES
+    # =====================================================
+    #
+    # These rules ALWAYS override ML probability.
+    #
+    # Safety policy > ML prediction
+    # =====================================================
 
-    if attempt_count >= MAX_PAYMENT_ATTEMPTS:
+    # -----------------------------------------------------
+    # 6. Maximum attempts reached
+    # -----------------------------------------------------
+
+    if actual_attempt_count >= MAX_PAYMENT_ATTEMPTS:
 
         decision = "STOP_RETRIES"
+
         priority = 100
 
         reason = (
@@ -146,27 +232,51 @@ def create_recovery_decision(
             "Further automatic retries are blocked."
         )
 
-    # ---------------------------------------------------------
-    # 6. Non-recoverable failure
-    # ---------------------------------------------------------
+    # -----------------------------------------------------
+    # 7. Transaction already captured
+    # -----------------------------------------------------
 
-    elif failure_classification == "NON_RECOVERABLE":
+    elif transaction.status == "captured":
 
-        decision = "DO_NOT_RETRY"
+        decision = "STOP_RETRIES"
+
         priority = 100
 
         reason = (
-            "Failure indicates a condition where "
-            "automatic retry is unsafe."
+            "Transaction has already been captured. "
+            "Further recovery attempts are prohibited."
         )
 
-    # ---------------------------------------------------------
-    # 7. Customer action required
-    # ---------------------------------------------------------
+    # -----------------------------------------------------
+    # 8. Non-recoverable failure
+    # -----------------------------------------------------
 
-    elif failure_classification == "CUSTOMER_ACTION":
+    elif (
+        failure_classification
+        == "NON_RECOVERABLE"
+    ):
+
+        decision = "DO_NOT_RETRY"
+
+        priority = 100
+
+        reason = (
+            "Failure is classified as "
+            "non-recoverable. Automatic retry "
+            "is prohibited regardless of ML confidence."
+        )
+
+    # -----------------------------------------------------
+    # 9. Customer action required
+    # -----------------------------------------------------
+
+    elif (
+        failure_classification
+        == "CUSTOMER_ACTION"
+    ):
 
         decision = "REQUEST_CUSTOMER_ACTION"
+
         priority = 80
 
         reason = (
@@ -174,71 +284,109 @@ def create_recovery_decision(
             "before another recovery attempt."
         )
 
-    # ---------------------------------------------------------
-    # 8. Retryable technical failure
-    # ---------------------------------------------------------
+    # =====================================================
+    # ML-DRIVEN POLICY
+    # =====================================================
 
-    elif failure_classification == "RETRYABLE":
+    # -----------------------------------------------------
+    # 10. Retryable failure + HIGH confidence
+    # -----------------------------------------------------
+    #
+    # >= 70%
+    # -> RETRY_PAYMENT
+    #
 
-        if risk_assessment.recovery_probability >= 0.70:
+    elif (
+        failure_classification == "RETRYABLE"
+        and recovery_probability
+        >= HIGH_CONFIDENCE
+    ):
 
-            decision = "RETRY_PAYMENT"
-            priority = 90
+        decision = "RETRY_PAYMENT"
 
-            reason = (
-                "Failure appears temporary or technical "
-                "and the payment has a high probability "
-                "of successful recovery."
-            )
+        priority = 90
 
-            scheduled_at = (
-                datetime.utcnow()
-                + timedelta(minutes=15)
-            )
+        reason = (
+            "Failure is technically retryable and "
+            "the ML model predicts high recovery "
+            "confidence. Automatic payment recovery "
+            "is permitted."
+        )
 
-        elif risk_assessment.recovery_probability >= 0.40:
+        scheduled_at = (
+            datetime.utcnow()
+            + timedelta(minutes=15)
+        )
 
-            decision = "RETRY_PAYMENT"
-            priority = 60
+    # -----------------------------------------------------
+    # 11. Medium confidence
+    # -----------------------------------------------------
+    #
+    # 40% - 69%
+    # -> REQUEST_CUSTOMER_ACTION
+    #
 
-            reason = (
-                "Failure appears technically retryable, "
-                "but recovery confidence is moderate."
-            )
+    elif (
+        recovery_probability
+        >= MEDIUM_CONFIDENCE
+    ):
 
-            scheduled_at = (
-                datetime.utcnow()
-                + timedelta(hours=1)
-            )
+        decision = "REQUEST_CUSTOMER_ACTION"
 
-        else:
-
-            decision = "ESCALATE"
-            priority = 70
-
-            reason = (
-                "Failure may be retryable, but recovery "
-                "confidence is too low for automatic retry."
-            )
-
-    # ---------------------------------------------------------
-    # 9. Unknown failure
-    # ---------------------------------------------------------
-
-    else:
-
-        decision = "ESCALATE"
         priority = 70
 
         reason = (
-            "Failure reason is not recognized by the "
-            "current recovery policy. Manual review "
-            "is required."
+            "ML recovery confidence is moderate. "
+            "Automatic retry is not justified; "
+            "customer action is requested before "
+            "another payment attempt."
         )
 
-    # ---------------------------------------------------------
-    # 10. Store recovery decision
-    # ---------------------------------------------------------
+    # -----------------------------------------------------
+    # 12. Low confidence
+    # -----------------------------------------------------
+    #
+    # 20% - 39%
+    # -> ESCALATE
+    #
+
+    elif (
+        recovery_probability
+        >= LOW_CONFIDENCE
+    ):
+
+        decision = "ESCALATE"
+
+        priority = 70
+
+        reason = (
+            "ML recovery confidence is low. "
+            "Automatic payment retry is blocked "
+            "and the case is escalated for review."
+        )
+
+    # -----------------------------------------------------
+    # 13. Very low confidence
+    # -----------------------------------------------------
+    #
+    # < 20%
+    # -> DO_NOT_RETRY
+    #
+
+    else:
+
+        decision = "DO_NOT_RETRY"
+
+        priority = 100
+
+        reason = (
+            "ML recovery confidence is very low. "
+            "Further automatic recovery is blocked."
+        )
+
+    # -----------------------------------------------------
+    # 14. Store recovery decision
+    # -----------------------------------------------------
 
     recovery_decision = RecoveryDecision(
         transaction_id=transaction.id,
@@ -247,17 +395,18 @@ def create_recovery_decision(
         reason=reason,
         status="pending",
         scheduled_at=scheduled_at,
-        policy_version="policy-v1",
+        policy_version="policy-v2",
         created_at=datetime.utcnow(),
         updated_at=datetime.utcnow(),
     )
 
     db.add(recovery_decision)
+
     db.flush()
 
-    # ---------------------------------------------------------
-    # 11. Audit recovery decision
-    # ---------------------------------------------------------
+    # -----------------------------------------------------
+    # 15. Audit decision
+    # -----------------------------------------------------
 
     record_audit_event(
         db=db,
@@ -265,14 +414,20 @@ def create_recovery_decision(
         decision_id=recovery_decision.id,
         event_type="recovery_decision_created",
         source="recovery-decision-service",
-        model_version=risk_assessment.model_version,
+        model_version=(
+            risk_assessment.model_version
+        ),
         details=(
             f"Decision={decision}; "
             f"priority={priority}; "
             f"status=pending; "
             f"recovery_probability="
-            f"{risk_assessment.recovery_probability:.4f}; "
-            f"policy=policy-v1."
+            f"{recovery_probability:.4f}; "
+            f"failure_classification="
+            f"{failure_classification}; "
+            f"actual_attempts="
+            f"{actual_attempt_count}; "
+            f"policy=policy-v2."
         ),
     )
 
